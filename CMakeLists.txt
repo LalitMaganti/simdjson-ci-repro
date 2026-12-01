@@ -12,7 +12,7 @@ endif()
 project(
     simdjson
     # The version number is modified by tools/release.py
-    VERSION 5.0.5
+    VERSION 5.3.0
     DESCRIPTION "Parsing gigabytes of JSON per second"
     HOMEPAGE_URL "https://simdjson.org/"
     LANGUAGES CXX C
@@ -29,8 +29,8 @@ string(
 # ---- Options, variables ----
 
 # These version numbers are modified by tools/release.py
-set(SIMDJSON_LIB_VERSION "34.0.0" CACHE STRING "simdjson library version")
-set(SIMDJSON_LIB_SOVERSION "34" CACHE STRING "simdjson library soversion")
+set(SIMDJSON_LIB_VERSION "38.0.0" CACHE STRING "simdjson library version")
+set(SIMDJSON_LIB_SOVERSION "38" CACHE STRING "simdjson library soversion")
 
 option(SIMDJSON_BUILD_STATIC_LIB "Build simdjson_static library along with simdjson (only makes sense if BUILD_SHARED_LIBS=ON)" OFF)
 if(SIMDJSON_BUILD_STATIC_LIB AND NOT BUILD_SHARED_LIBS)
@@ -230,7 +230,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.16")
     <vector>
   )
 
-  if(SIMDJSON_HAS_BIT_HEADER)
+  if(SIMDJSON_HAS_BIT_HEADER AND CMAKE_CXX_STANDARD VERSION_GREATER_EQUAL 20)
     list(APPEND SIMDJSON_PRECOMPILE_HEADERS <bit>)
   endif()
 
@@ -356,6 +356,12 @@ option(SIMDJSON_ENABLE_NAN_INF "Allow parsing of NaN and Infinity JSON values" O
 if(SIMDJSON_ENABLE_NAN_INF)
   message(STATUS "simdjson NaN and Infinity parsing is enabled.")
   simdjson_add_props(target_compile_definitions PUBLIC SIMDJSON_ENABLE_NAN_INF=1)
+endif()
+
+option(SIMDJSON_ALLOW_TRAILING_COMMAS "Allow a comma before the closing bracket of an array or object (On-Demand)" OFF)
+if(SIMDJSON_ALLOW_TRAILING_COMMAS)
+  message(STATUS "simdjson trailing commas are allowed.")
+  simdjson_add_props(target_compile_definitions PUBLIC SIMDJSON_ALLOW_TRAILING_COMMAS=1)
 endif()
 
 # GCC and Clang have horrendous Debug builds when using SIMD.
@@ -499,6 +505,11 @@ elseif(SIMDJSON_DEVELOPER_MODE AND NOT is_top_project)
   message(AUTHOR_WARNING "Developer mode in simdjson is intended for the developers of simdjson")
 endif()
 
+option(SIMDJSON_BUILD_TOOLS "Build and install the sjmin command-line tool" OFF)
+if(SIMDJSON_BUILD_TOOLS AND NOT SIMDJSON_DEVELOPER_MODE)
+  add_subdirectory(tools)
+endif()
+
 if(NOT SIMDJSON_DEVELOPER_MODE)
   return()
 endif()
@@ -509,13 +520,18 @@ set(
     SIMDJSON_USER_CMAKECACHE
     "${CMAKE_BINARY_DIR}/.simdjson-user-CMakeCache.txt"
 )
-add_custom_target(
-    simdjson-user-cmakecache
+add_custom_command(
+    OUTPUT "${SIMDJSON_USER_CMAKECACHE}"
     COMMAND "${CMAKE_COMMAND}"
     -D "BINARY_DIR=${CMAKE_BINARY_DIR}"
     -D "USER_CMAKECACHE=${SIMDJSON_USER_CMAKECACHE}"
     -P "${PROJECT_SOURCE_DIR}/cmake/simdjson-user-cmakecache.cmake"
+    DEPENDS "${CMAKE_BINARY_DIR}/CMakeCache.txt" "${PROJECT_SOURCE_DIR}/cmake/simdjson-user-cmakecache.cmake"
     VERBATIM
+)
+add_custom_target(
+    simdjson-user-cmakecache
+    DEPENDS "${SIMDJSON_USER_CMAKECACHE}"
 )
 
 # Setup tests
@@ -525,8 +541,8 @@ add_custom_target(all_tests)
 
 add_subdirectory(windows)
 include(cmake/CPM.cmake)
-add_subdirectory(dependencies) ## This needs to be before tools because of cxxopts
-add_subdirectory(tools)  ## This needs to be before tests because of cxxopts
+add_subdirectory(dependencies)
+add_subdirectory(tools) ## This needs to be before tests because of sjmin
 
 # Data: jsonexamples is left with only the bare essential.
 # most of the data has been moved to https://github.com/simdjson/simdjson-data

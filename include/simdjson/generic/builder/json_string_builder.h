@@ -3,6 +3,7 @@
 #ifndef SIMDJSON_CONDITIONAL_INCLUDE
 #define SIMDJSON_GENERIC_STRING_BUILDER_H
 #include "simdjson/generic/implementation_simdjson_result_base.h"
+#include "simdjson/internal/json_escape.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
 
 namespace simdjson {
@@ -39,6 +40,39 @@ struct has_custom_serialization : std::false_type {};
 
 namespace SIMDJSON_IMPLEMENTATION {
 namespace builder {
+
+using simdjson::internal::escape_best::write_string_escaped;
+
+#if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+/**
+ * A contiguous, sized range of integers that string_builder serializes as a
+ * JSON array of numbers in one pass. Booleans and character types are excluded,
+ * and so are integers wider than 64 bits. In C++26, std::optional is a
+ * contiguous range: it is excluded so that the optional overload is chosen.
+ */
+template <typename R>
+concept integer_array =
+    std::ranges::contiguous_range<R> && std::ranges::sized_range<R> &&
+    !concepts::optional_type<R> &&
+    std::is_integral_v<std::ranges::range_value_t<R>> &&
+    sizeof(std::ranges::range_value_t<R>) <= sizeof(uint64_t) &&
+    !std::is_same_v<std::ranges::range_value_t<R>, bool> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, char> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, signed char> &&
+    !std::is_same_v<std::ranges::range_value_t<R>, unsigned char>;
+
+namespace internal {
+// Elements must be class types (std::string, std::string_view, ...): a
+// range of const char * would pay strlen twice.
+template <typename R>
+concept contiguous_string_range =
+    std::ranges::contiguous_range<R> && !concepts::optional_type<R> &&
+    !std::is_convertible_v<R, std::string_view> &&
+    std::is_class_v<std::ranges::range_value_t<R>> &&
+    std::is_convertible_v<std::ranges::range_value_t<R>, std::string_view>;
+} // namespace internal
+#endif
+
 /**
  * A builder for JSON strings representing documents. This is a low-level
  * builder that is not meant to be used directly by end-users. Though it
@@ -67,6 +101,18 @@ public:
   template<typename number_type,
     typename = typename std::enable_if<std::is_arithmetic<number_type>::value>::type>
   simdjson_inline void append(number_type v) noexcept;
+
+#ifdef __SIZEOF_INT128__
+  /**
+   * Integers wider than 64 bits are not supported. Without these overloads, a
+   * 128-bit integer would either be truncated to 64 bits by append(number_type)
+   * (when the standard library counts it as arithmetic, as libc++ does) or be
+   * converted to char by append(char) (when it does not, as libstdc++ does in
+   * strict ISO mode).
+   */
+  void append(__int128_t v) noexcept = delete;
+  void append(__uint128_t v) noexcept = delete;
+#endif
 
   /**
    * Append character c.
@@ -180,9 +226,20 @@ public:
   simdjson_inline void append(const T &value);
 #endif
 #if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+  // Contiguous arrays of integers, written without a capacity check per element.
+  template <integer_array R>
+  requires(!require_custom_serialization<R>)
+  simdjson_inline void append(const R &range) noexcept;
+  // Contiguous arrays of strings: one capacity check, then quoted escaped
+  // elements. Same rationale as the integer-array writer.
+  template <std::ranges::contiguous_range R>
+  requires (internal::contiguous_string_range<R> && !require_custom_serialization<R>)
+  simdjson_inline void append(const R &range) noexcept;
   // Support for range-based appending (std::ranges::view, etc.)
   template <std::ranges::range R>
-requires (!std::is_convertible<R, std::string_view>::value && !concepts::optional_type<R> && !require_custom_serialization<R>)
+  requires(!std::is_convertible<R, std::string_view>::value && !concepts::optional_type<R> &&
+           !require_custom_serialization<R> && !integer_array<R> &&
+           !internal::contiguous_string_range<R>)
   simdjson_inline void append(const R &range) noexcept;
 #endif
   /**
@@ -214,7 +271,23 @@ requires (!std::is_convertible<R, std::string_view>::value && !concepts::optiona
    * The result may not be valid UTF-8 if some of your content was not valid UTF-8.
    * Use validate_unicode() to check the content if needed.
    */
-  simdjson_inline operator std::string() const noexcept(false);
+  simdjson_inline operator std::string() const & noexcept(false);
+
+  /**
+   * Moves the written JSON buffer out of the builder into an std::string,
+   * see move_to(). The builder is left empty and can be reused.
+   * Throws if memory allocation failed.
+   *
+   * Used for copy-initialization from an rvalue, e.g.
+   * `std::string s = std::move(builder);`, and for `return builder;` from a
+   * function returning std::string (implicit move, C++20 or as an extension).
+   * Direct-initialization, `std::string s(std::move(builder));`, may copy
+   * through operator std::string_view() instead, depending on the compiler.
+   *
+   * The result may not be valid UTF-8 if some of your content was not valid UTF-8.
+   * Use validate_unicode() to check the content if needed.
+   */
+  inline operator std::string() && noexcept(false);
 
   /**
    * Creates an std::string_view from the written JSON buffer.
@@ -248,13 +321,17 @@ requires (!std::is_convertible<R, std::string_view>::value && !concepts::optiona
 
   /**
    * Moves the written JSON buffer into out, replacing its content, without
-   * copying it. The builder is left empty and gives up its memory.
-   * Returns an error, and leaves out unchanged, if memory allocation failed.
+   * copying it. When the content fills at most half of the buffer, it is
+   * copied instead, so that a small result does not keep the whole buffer
+   * allocated. The builder is left empty: it keeps its buffer when the
+   * content was copied, and gives up its memory when the buffer was moved.
+   * Returns an error, and leaves out and the builder unchanged, if memory
+   * allocation failed.
    *
    * The result may not be valid UTF-8 if some of your content was not valid UTF-8.
    * Use validate_unicode() to check the content.
    */
-  simdjson_warn_unused simdjson_inline error_code move_to(std::string &out) noexcept;
+  simdjson_warn_unused inline error_code move_to(std::string &out) noexcept;
 
   /**
    * Return true if the content is valid UTF-8.
@@ -304,6 +381,14 @@ private:
   simdjson_inline void append_static_string() noexcept;
 #endif
 
+#if SIMDJSON_SUPPORTS_RANGES && SIMDJSON_SUPPORTS_CONCEPTS
+  /**
+   * Append an array of integers too long to reserve its worst case at once.
+   */
+  template <typename int_type>
+  void append_long_integer_array(const int_type *data, size_t n) noexcept;
+#endif
+
   /**
    * Grow the buffer to at least desired_capacity bytes.
    * If the allocation fails, is_valid is set to false. We expect
@@ -328,6 +413,18 @@ private:
   bool is_valid{true};
 };
 
+namespace internal {
+// Appends value as a JSON value. A char is a one-character string, as in
+// append_key_value(): string_builder::append(char) appends a raw character.
+template <typename T>
+simdjson_inline void append_value(string_builder &b, const T &value) {
+  b.append(value);
+}
+simdjson_inline void append_value(string_builder &b, char value) {
+  b.escape_and_append_with_quotes(value);
+}
+} // namespace internal
+
 
 
 }
@@ -336,21 +433,12 @@ private:
 
 #if !SIMDJSON_STATIC_REFLECTION
 // fallback implementation until we have static reflection
+// Defined in json_string_builder-inl.h so number arrays can write straight
+// into the destination string (one allocation, no builder copy).
 template <class Z>
-simdjson_warn_unused simdjson_result<std::string> to_json(const Z &z, size_t initial_capacity = simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder::DEFAULT_INITIAL_CAPACITY) {
-  simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder b(initial_capacity);
-  b.append(z);
-  std::string s;
-  auto e = b.move_to(s);
-  if(e) { return e; }
-  return s;
-}
+simdjson_warn_unused simdjson_result<std::string> to_json(const Z &z, size_t initial_capacity = simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder::DEFAULT_INITIAL_CAPACITY);
 template <class Z>
-simdjson_warn_unused error_code to_json(const Z &z, std::string &s, size_t initial_capacity = simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder::DEFAULT_INITIAL_CAPACITY) {
-  simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder b(initial_capacity);
-  b.append(z);
-  return b.move_to(s);
-}
+simdjson_warn_unused error_code to_json(const Z &z, std::string &s, size_t initial_capacity = simdjson::SIMDJSON_IMPLEMENTATION::builder::string_builder::DEFAULT_INITIAL_CAPACITY);
 #endif
 
 #if SIMDJSON_SUPPORTS_CONCEPTS

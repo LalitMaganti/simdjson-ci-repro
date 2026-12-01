@@ -8,37 +8,46 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant:
-        - before
-        - after
-        mode:
-        - untraced
-        - traced
+        variant: [before, after]
+        mode: [untraced, traced]
+        config: [asan, plain]
+        exclude:
+        - mode: traced
+          config: plain
     runs-on: ubuntu-24.04
+    name: ${{ matrix.config }} ${{ matrix.variant }} ${{ matrix.mode }}
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
     - name: Runner hardware
       run: nproc; free -g | head -2; lscpu | grep -E 'Model name|Thread|Core|Socket'
-    - name: Configure (as ubuntu24-sani.yml, address sanitizer)
-      run: "mkdir builddebug && cd builddebug\ncmake -DSIMDJSON_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug -DSIMDJSON_GOOGLE_BENCHMARKS=OFF \\\n  -DSIMDJSON_DEVELOPER_MODE=ON -DBUILD_SHARED_LIBS=OFF ..\n"
+    - name: Configure
+      run: |
+        mkdir builddebug && cd builddebug
+        if [ "${{ matrix.config }}" = asan ]; then
+          # As ubuntu24-sani.yml (address sanitizer)
+          cmake -DSIMDJSON_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug -DSIMDJSON_GOOGLE_BENCHMARKS=OFF -DSIMDJSON_DEVELOPER_MODE=ON -DBUILD_SHARED_LIBS=OFF ..
+        else
+          # As ubuntu24-clang20.yml / ubuntu22.yml style plain developer build
+          cmake -DSIMDJSON_DEVELOPER_MODE=ON ..
+        fi
     - name: Build (untraced, timed)
       if: matrix.mode == 'untraced'
       shell: bash
-      run: 'cd builddebug
-
+      run: |
+        cd builddebug
         if [ "${{ matrix.variant }}" = after ]; then export CMAKE_BUILD_PARALLEL_LEVEL=4; fi
-
+        s=$(date +%s.%N)
         cmake --build .
-
-        '
-    - uses: LalitMaganti/buildprof@v0.2.8
-      with:
-        artifact-name: simdjson-${{ matrix.variant }}-${{ matrix.mode }}
-        command: 'cd builddebug
-
-          if [ "${{ matrix.variant }}" = after ]; then export CMAKE_BUILD_PARALLEL_LEVEL=4; fi
-
-          cmake --build .
-
-          '
+        e=$(date +%s.%N)
+        echo "BUILD_SECONDS ${{ matrix.config }} ${{ matrix.variant }} $(echo "$e - $s" | bc)" | tee -a $GITHUB_STEP_SUMMARY
+    - name: Test (untraced only)
+      if: matrix.mode == 'untraced'
+      run: cd builddebug && ctest --output-on-failure -LE explicitonly -j
+    - uses: LalitMaganti/buildprof@v0.3.0
       if: matrix.mode == 'traced'
+      with:
+        artifact-name: simdjson-${{ matrix.config }}-${{ matrix.variant }}-${{ matrix.mode }}
+        command: |
+          cd builddebug
+          if [ "${{ matrix.variant }}" = after ]; then export CMAKE_BUILD_PARALLEL_LEVEL=4; fi
+          cmake --build .

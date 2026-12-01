@@ -103,10 +103,9 @@ simdjson_inline simdjson_result<std::string_view> array::raw_json() noexcept {
   const uint8_t * starting_point{iter.peek_start()};
   auto error = consume();
   if(error) { return error; }
-  // After 'consume()', we could be left pointing just beyond the document, but that
-  // is ok because we are not going to dereference the final pointer position, we just
-  // use it to compute the length in bytes.
-  const uint8_t * final_point{iter._json_iter->unsafe_pointer()};
+  // After 'consume()', the last token consumed is the closing bracket: we end on it
+  // rather than on the next token, which may follow white space.
+  const uint8_t * final_point{iter._json_iter->token.peek(-1) + 1};
   return std::string_view(reinterpret_cast<const char*>(starting_point), size_t(final_point - starting_point));
 }
 
@@ -164,15 +163,12 @@ inline simdjson_result<value> array::at_pointer(std::string_view json_pointer) n
   size_t i;
   SIMDJSON_TRY(internal::parse_json_pointer_array_index(json_pointer, array_index, i));
   // Get the child
-  auto child = at(array_index);
+  value child;
   // If there is an error, it ends here
-  if(child.error()) {
-    return child;
-  }
-
+  SIMDJSON_TRY(at(array_index).get(child));
   // If there is a /, we're not done yet, call recursively.
   if (i < json_pointer.length()) {
-    child = child.at_pointer(json_pointer.substr(i));
+    return child.at_pointer(json_pointer.substr(i));
   }
   return child;
 }
@@ -193,6 +189,11 @@ inline error_code array::for_each_at_path_with_wildcard(std::string_view json_pa
   // The path is split once: every element reached by a wildcard sees the same
   // remaining path, so re-parsing it at each one would be quadratic.
   const std::vector<internal::json_path_segment> path = internal::split_json_path(json_path);
+  // A path that cannot be parsed matches nothing, whatever the document: say
+  // so rather than letting the walk skip it as a mismatch below a wildcard.
+  if (path.back().key.empty()) {
+    return INVALID_JSON_POINTER;
+  }
   return for_each_at_path_segments(path, 0, callback);
 }
 

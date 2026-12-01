@@ -1,10 +1,11 @@
 #ifndef SIMDJSON_GENERIC_BUILDER_H
 
 #ifndef SIMDJSON_CONDITIONAL_INCLUDE
-#define SIMDJSON_GENERIC_STRING_BUILDER_H
+#define SIMDJSON_GENERIC_BUILDER_H
 #include "simdjson/generic/builder/json_string_builder.h"
 #include "simdjson/concepts.h"
 #include "simdjson/annotations.h"
+#include "simdjson/internal/json_escape.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
 #if SIMDJSON_STATIC_REFLECTION
 
@@ -27,10 +28,9 @@ namespace builder {
 // included at the point this header is parsed; without these forwards,
 // name lookup falls back to the wrong outer namespace).
 namespace internal {
-simdjson_really_inline char *write_uint_jeaiii(char *p, uint64_t v) noexcept;
+using simdjson::internal::write_uint;
 simdjson_inline char *write_double(char *p, double v) noexcept;
 } // namespace internal
-simdjson_really_inline size_t write_string_escaped(const std::string_view input, char *out);
 
 SIMDJSON_PUSH_DISABLE_WARNINGS
 SIMDJSON_DISABLE_GCC_WARNING(-Warray-bounds)
@@ -243,7 +243,7 @@ template <class W, class T>
 simdjson_really_inline void atom_fields(W &w, const T &t, bool &first) {
   // Per-field block: ensure key+value worst case, then write key + value
   // through the writer's local pos. For arithmetic fields, the integer
-  // write happens directly via write_uint_jeaiii on w.ptr+w.pos, so pos
+  // write happens directly via write_uint on w.ptr+w.pos, so pos
   // never round-trips through memory.
   template for (constexpr auto dm : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))) {
     if constexpr (is_serialized_member(dm)) {
@@ -388,9 +388,11 @@ simdjson_really_inline constexpr void atom(W &w, const T &m) {
 template<class W, typename number_type,
          typename = typename std::enable_if<std::is_arithmetic<number_type>::value && !std::is_same_v<number_type, char>>::type>
 simdjson_really_inline constexpr void atom(W &w, const number_type t) {
+  static_assert(sizeof(number_type) <= sizeof(uint64_t),
+                "Integers wider than 64 bits are not supported");
   // Booleans / floats: defer to string_builder (rare path; keeps writer hot
   // path free of float-formatter machinery). For integers, write directly
-  // via jeaiii using local pos.
+  // via write_uint using local pos.
   if constexpr (std::is_same_v<number_type, bool>) {
     if (t) {
       if (!w.ensure(4)) return;
@@ -409,7 +411,7 @@ simdjson_really_inline constexpr void atom(W &w, const number_type t) {
     }
   } else if constexpr (std::is_unsigned_v<number_type>) {
     if (!w.ensure(20)) return;
-    char *end = internal::write_uint_jeaiii(
+    char *end = internal::write_uint(
         w.ptr + w.pos, static_cast<uint64_t>(t));
     w.pos = static_cast<size_t>(end - w.ptr);
   } else {
@@ -420,7 +422,7 @@ simdjson_really_inline constexpr void atom(W &w, const number_type t) {
     U pv = negative ? U(0) - static_cast<U>(t) : static_cast<U>(t);
     w.ptr[w.pos] = '-';
     w.pos += negative;
-    char *end = internal::write_uint_jeaiii(
+    char *end = internal::write_uint(
         w.ptr + w.pos, static_cast<uint64_t>(pv));
     w.pos = static_cast<size_t>(end - w.ptr);
   }
@@ -909,4 +911,4 @@ simdjson_warn_unused simdjson_result<std::string> extract_from(const T &obj, siz
 
 #endif // SIMDJSON_STATIC_REFLECTION
 
-#endif
+#endif // SIMDJSON_GENERIC_BUILDER_H

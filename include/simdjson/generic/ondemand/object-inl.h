@@ -152,7 +152,7 @@ simdjson_flatten simdjson_inline for_each_result object::for_each(Func&& on_matc
     if (!it.is_open()) { break; }
     // Skip the value (a no-op if the callback consumed it) and step to the next
     // field; has_next_field() ends the container on '}', which closes the loop.
-    if ((error = it.skip_child())) { it.abandon(); return {error, matched}; }
+    if ((error = it.skip_field_child())) { it.abandon(); return {error, matched}; }
     if ((error = it.has_next_field().error())) { return {error, matched}; }
   }
   return {SUCCESS, matched};
@@ -264,7 +264,9 @@ simdjson_inline simdjson_result<std::string_view> object::raw_json() noexcept {
   const uint8_t * starting_point{iter.peek_start()};
   auto error = consume();
   if(error) { return error; }
-  const uint8_t * final_point{iter._json_iter->peek()};
+  // After 'consume()', the last token consumed is the closing brace: we end on it
+  // rather than on the next token, which may follow white space.
+  const uint8_t * final_point{iter._json_iter->token.peek(-1) + 1};
   return std::string_view(reinterpret_cast<const char*>(starting_point), size_t(final_point - starting_point));
 }
 
@@ -308,7 +310,8 @@ inline simdjson_result<value> object::at_pointer(std::string_view json_pointer) 
   size_t slash = json_pointer.find('/');
   std::string_view key = json_pointer.substr(0, slash);
   // Grab the child with the given key
-  simdjson_result<value> child;
+  value child;
+  error_code error;
 
   // If there is an escape character in the key, unescape it and then get the child.
   size_t escape = key.find('~');
@@ -328,16 +331,16 @@ inline simdjson_result<value> object::at_pointer(std::string_view json_pointer) 
       }
       escape = unescaped.find('~', escape+1);
     } while (escape != std::string::npos);
-    child = find_field(unescaped);  // Take note find_field does not unescape keys when matching
+    error = find_field(unescaped).get(child);  // Take note find_field does not unescape keys when matching
   } else {
-    child = find_field(key);
+    error = find_field(key).get(child);
   }
-  if(child.error()) {
-    return child; // we do not continue if there was an error
+  if(error) {
+    return error; // we do not continue if there was an error
   }
   // If there is a /, we have to recurse and look up more of the path
   if (slash != std::string_view::npos) {
-    child = child.at_pointer(json_pointer.substr(slash));
+    return child.at_pointer(json_pointer.substr(slash));
   }
   return child;
 }
@@ -360,6 +363,11 @@ inline error_code object::for_each_at_path_with_wildcard(std::string_view json_p
   // The path is split once: every field reached by a wildcard sees the same
   // remaining path, so re-parsing it at each one would be quadratic.
   const std::vector<internal::json_path_segment> path = internal::split_json_path(json_path);
+  // A path that cannot be parsed matches nothing, whatever the document: say
+  // so rather than letting the walk skip it as a mismatch below a wildcard.
+  if (path.back().key.empty()) {
+    return INVALID_JSON_POINTER;
+  }
   return for_each_at_path_segments(path, 0, callback);
 }
 

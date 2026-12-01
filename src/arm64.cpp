@@ -30,20 +30,21 @@ namespace simdjson { namespace arm64 { namespace { namespace stage1 {
 simdjson_inline void bit_indexer::write(uint32_t idx, uint64_t bits) {
   if (bits == 0) { return; }
 
+  uint32_t *dst = this->tail;
   const int cnt = static_cast<int>(count_ones(bits));
 #if SIMDJSON_PREFER_REVERSE_BITS
   bits = reverse_bits(bits);
 #endif
-  write_indexes<0, 4>(idx, bits);
+  write_indexes<0, 4>(dst, idx, bits);
   if (simdjson_unlikely(4 < cnt)) {
-    write_indexes_stepped<4, 24, 2>(idx, bits, cnt);
+    write_indexes_stepped<4, 24, 2>(dst, idx, bits, cnt);
   }
   if (simdjson_unlikely(24 < cnt)) {
     for (int i = 24; i < cnt; ++i) {
-      write_index(idx, bits, i);
+      write_index(dst, idx, bits, i);
     }
   }
-  this->tail += cnt;
+  this->tail = dst + cnt;
 }
 
 }}}} // namespace simdjson::arm64::(anonymous)::stage1
@@ -119,18 +120,6 @@ simdjson_inline bool is_ascii(const simd8x64<uint8_t>& input) {
     return bits.max_val() < 0x80u;
 }
 
-simdjson_unused simdjson_inline simd8<bool> must_be_continuation(const simd8<uint8_t> prev1, const simd8<uint8_t> prev2, const simd8<uint8_t> prev3) {
-    simd8<bool> is_second_byte = prev1 >= uint8_t(0xc0u);
-    simd8<bool> is_third_byte  = prev2 >= uint8_t(0xe0u);
-    simd8<bool> is_fourth_byte = prev3 >= uint8_t(0xf0u);
-    // Use ^ instead of | for is_*_byte, because ^ is commutative, and the caller is using ^ as well.
-    // This will work fine because we only have to report errors for cases with 0-1 lead bytes.
-    // Multiple lead bytes implies 2 overlapping multibyte characters, and if that happens, there is
-    // guaranteed to be at least *one* lead byte that is part of only 1 other multibyte character.
-    // The error will be detected there.
-    return is_second_byte ^ is_third_byte ^ is_fourth_byte;
-}
-
 simdjson_inline simd8<uint8_t> must_be_2_3_continuation(const simd8<uint8_t> prev2, const simd8<uint8_t> prev3) {
     simd8<uint8_t> is_third_byte  = prev2.saturating_sub(0xe0u-0x80); // Only 111_____ will be >= 0x80
     simd8<uint8_t> is_fourth_byte = prev3.saturating_sub(0xf0u-0x80); // Only 1111____ will be >= 0x80
@@ -170,7 +159,11 @@ simdjson_warn_unused error_code dom_parser_implementation::stage2(dom::document 
 }
 
 simdjson_warn_unused error_code dom_parser_implementation::stage2_next(dom::document &_doc) noexcept {
-  return stage2::tape_builder::parse_document<true>(*this, _doc);
+  return stage2::tape_builder::parse_next_document(*this, _doc);
+}
+
+internal::dom_parser_implementation::stage2_next_function_t dom_parser_implementation::stage2_next_function(bool bounded) const noexcept {
+  return bounded ? stage2::tape_builder::parse_next_bounded_document : stage2::tape_builder::parse_next_document;
 }
 
 SIMDJSON_NO_SANITIZE_MEMORY
